@@ -10,7 +10,9 @@ pub type GuiMenuSectionCallback = extern "C" fn(ui: *mut c_void, userdata: *mut 
 type HachimiInstanceFn = unsafe extern "C" fn() -> usize;
 type HachimiGetInterceptorFn = unsafe extern "C" fn(usize) -> usize;
 type InterceptorHookFn = unsafe extern "C" fn(usize, *mut c_void, *mut c_void) -> *mut c_void;
+type InterceptorUnhookFn = unsafe extern "C" fn(usize, *mut c_void) -> *mut c_void;
 type InterceptorGetTrampolineFn = unsafe extern "C" fn(usize, *mut c_void) -> *mut c_void;
+type ResolveSymbolFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type GetAssemblyImageFn = unsafe extern "C" fn(*const c_char) -> usize;
 type GetClassFn = unsafe extern "C" fn(usize, *const c_char, *const c_char) -> usize;
 type GetMethodAddrFn = unsafe extern "C" fn(usize, *const c_char, i32) -> usize;
@@ -26,7 +28,9 @@ type GuiUiTextEditSinglelineFn = unsafe extern "C" fn(*mut c_void, *mut c_char, 
 struct Api {
     interceptor: usize,
     hook: InterceptorHookFn,
+    unhook: InterceptorUnhookFn,
     get_trampoline: InterceptorGetTrampolineFn,
+    resolve_symbol: ResolveSymbolFn,
     get_assembly_image: GetAssemblyImageFn,
     get_class: GetClassFn,
     get_method_addr: GetMethodAddrFn,
@@ -44,42 +48,47 @@ struct Api {
 static API: OnceCell<Api> = OnceCell::new();
 
 pub fn init(get_api: HachimiGetApiFn) -> bool {
-    let Some(api) = load_api(get_api) else {
-        return false;
+    let api = match load_api(get_api) {
+        Ok(api) => api,
+        Err(error) => {
+            let message = format!("HTTP 转发器初始化失败：{error}");
+            if let Some(log) = fetch::<LogFn>(get_api, "log") {
+                write_log(log, 1, &message);
+            } else {
+                eprintln!("{message}");
+            }
+            return false;
+        }
     };
 
     API.set(api).is_ok() || API.get().is_some()
 }
 
-fn load_api(get_api: HachimiGetApiFn) -> Option<Api> {
-    let Some(hachimi_instance) = fetch::<HachimiInstanceFn>(get_api, "hachimi_instance") else {
-        return None;
-    };
-    let Some(get_interceptor) =
-        fetch::<HachimiGetInterceptorFn>(get_api, "hachimi_get_interceptor")
-    else {
-        return None;
-    };
+fn load_api(get_api: HachimiGetApiFn) -> Result<Api, String> {
+    let hachimi_instance = required::<HachimiInstanceFn>(get_api, "hachimi_instance")?;
+    let get_interceptor = required::<HachimiGetInterceptorFn>(get_api, "hachimi_get_interceptor")?;
 
     let hachimi = unsafe { hachimi_instance() };
     if hachimi == 0 {
-        return None;
+        return Err("hachimi_instance 返回空对象".into());
     }
 
     let interceptor = unsafe { get_interceptor(hachimi) };
     if interceptor == 0 {
-        return None;
+        return Err("hachimi_get_interceptor 返回空对象".into());
     }
 
-    Some(Api {
+    Ok(Api {
         interceptor,
-        hook: fetch(get_api, "interceptor_hook")?,
-        get_trampoline: fetch(get_api, "interceptor_get_trampoline_addr")?,
-        get_assembly_image: fetch(get_api, "il2cpp_get_assembly_image")?,
-        get_class: fetch(get_api, "il2cpp_get_class")?,
-        get_method_addr: fetch(get_api, "il2cpp_get_method_addr")?,
+        hook: required(get_api, "interceptor_hook")?,
+        unhook: required(get_api, "interceptor_unhook")?,
+        get_trampoline: required(get_api, "interceptor_get_trampoline_addr")?,
+        resolve_symbol: required(get_api, "il2cpp_resolve_symbol")?,
+        get_assembly_image: required(get_api, "il2cpp_get_assembly_image")?,
+        get_class: required(get_api, "il2cpp_get_class")?,
+        get_method_addr: required(get_api, "il2cpp_get_method_addr")?,
         get_base_dir: fetch(get_api, "hachimi_get_base_dir"),
-        log: fetch(get_api, "log")?,
+        log: required(get_api, "log")?,
         gui_register_menu_section: fetch(get_api, "gui_register_menu_section"),
         gui_show_notification: fetch(get_api, "gui_show_notification"),
         gui_ui_heading: fetch(get_api, "gui_ui_heading"),
@@ -88,6 +97,10 @@ fn load_api(get_api: HachimiGetApiFn) -> Option<Api> {
         gui_ui_separator: fetch(get_api, "gui_ui_separator"),
         gui_ui_text_edit_singleline: fetch(get_api, "gui_ui_text_edit_singleline"),
     })
+}
+
+fn required<T: Copy>(get_api: HachimiGetApiFn, name: &str) -> Result<T, String> {
+    fetch(get_api, name).ok_or_else(|| format!("缺少必需的 Hachimi API：{name}"))
 }
 
 fn fetch<T: Copy>(get_api: HachimiGetApiFn, name: &str) -> Option<T> {
@@ -120,6 +133,23 @@ pub fn get_trampoline(hook_addr: usize) -> usize {
     }
 
     unsafe { (api.get_trampoline)(api.interceptor, hook_addr as *mut _) as usize }
+}
+
+pub fn unhook(hook_addr: usize) -> bool {
+    let Some(api) = API.get() else {
+        return false;
+    };
+    if hook_addr == 0 {
+        return false;
+    }
+
+    unsafe { !(api.unhook)(api.interceptor, hook_addr as *mut _).is_null() }
+}
+
+pub fn resolve_symbol(name: &CStr) -> *mut c_void {
+    API.get()
+        .map(|api| unsafe { (api.resolve_symbol)(name.as_ptr()) })
+        .unwrap_or(std::ptr::null_mut())
 }
 
 pub fn get_assembly_image(name: &CStr) -> usize {
@@ -215,9 +245,13 @@ pub fn log(level: i32, msg: &str) {
         return;
     };
 
-    let target = CString::new("httpforward_plugin").unwrap();
-    let message = CString::new(msg.replace('\0', "\\0")).unwrap();
-    unsafe { (api.log)(level, target.as_ptr(), message.as_ptr()) };
+    write_log(api.log, level, msg);
+}
+
+fn write_log(log: LogFn, level: i32, message: &str) {
+    let target = c"httpforward_plugin";
+    let message = CString::new(message.replace('\0', "\\0")).unwrap();
+    unsafe { log(level, target.as_ptr(), message.as_ptr()) };
 }
 
 fn with_cstring<T>(value: &str, f: impl FnOnce(&CString) -> T) -> T {

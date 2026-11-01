@@ -1,21 +1,8 @@
 //! Hachimi HTTP forward plugin: forwards game Request/Response to URA.
 //!
-//! Captures raw game traffic (URL + headers + body) and POSTs it to URA's
-//! `/notify/request` and `/notify/response` endpoints. The game URL is sent as
-//! an `X-Hachimi-Game-Url` header; the game's own request headers are
-//! forwarded under an `X-Hachimi-` prefix (so they can't collide with the
-//! forwarder's own transport headers). Hop-by-hop / content-length /
-//! content-type headers are dropped. URLs and headers are threaded through by
-//! hooking the Cute.Http layer:
-//!
-//! - `WWWRequest.Post(this, url, postData, headers)` — records the game URL
-//!   and request headers, and matches the parked request body from
-//!   `HttpHelper.CompressRequest`. The request is forwarded here; the
-//!   (url, headers) pair is queued for the matching response.
-//! - `HttpHelper.DecompressResponse(byte[])` — pops the oldest queued
-//!   (url, headers) in FIFO order (Cute.Http's task queue is serial, so
-//!   request and response strictly alternate) and forwards the decompressed
-//!   body, carrying the matching request's headers.
+//! Each WWWRequest.Post attempt owns one RequestId. Compressed request and
+//! response arrays are matched by identity; failed attempts never shift later
+//! responses. The worker receives only owned data and a pinned configuration.
 
 #![allow(non_snake_case)]
 
@@ -26,9 +13,9 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
-        Mutex, RwLock,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -36,6 +23,7 @@ use std::{
 use once_cell::sync::Lazy;
 
 pub mod api;
+mod managed;
 
 // info!/warn_! macros are #[macro_export] in api.rs, available at crate root.
 
@@ -48,18 +36,13 @@ const REQUEST_PATH: &str = "/notify/request";
 const RESPONSE_PATH: &str = "/notify/response";
 const FORWARD_QUEUE_CAPACITY: usize = 256;
 const PENDING_REQUEST_CAPACITY: usize = 64;
-const URL_MAP_CAPACITY: usize = 64;
+const ACTIVE_REQUEST_CAPACITY: usize = 64;
 const CONFIG_APPLY_DEBOUNCE_MS: u64 = 800;
 const MENU_INACTIVE_MS: u64 = 250;
 
 static CONFIG: Lazy<RwLock<NotifierConfig>> = Lazy::new(|| RwLock::new(NotifierConfig::load()));
-static CONFIG_VERSION: AtomicU64 = AtomicU64::new(0);
 static FORWARDER: Lazy<Option<SyncSender<ForwardJob>>> = Lazy::new(start_forwarder);
-static QUEUE_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
-static WORKER_DOWN_LOGGED: AtomicBool = AtomicBool::new(false);
-static POST_HOOKED: AtomicBool = AtomicBool::new(false);
-static REQUEST_DROPPED_LOGGED: AtomicBool = AtomicBool::new(false);
-static RESPONSE_DROPPED_LOGGED: AtomicBool = AtomicBool::new(false);
+static CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
 static GUI_STATE: Lazy<Mutex<ConfigEditorState>> =
     Lazy::new(|| Mutex::new(ConfigEditorState::from_config(&current_config())));
 static PENDING_CONFIG: Lazy<Mutex<Option<PendingConfig>>> = Lazy::new(|| Mutex::new(None));
@@ -72,28 +55,31 @@ static PENDING_REQUESTS: Lazy<Mutex<VecDeque<PendingRequest>>> =
 // Response side: maps a WWWRequest object / response byte-array identity to
 // its game URL, so DecompressResponse (which only sees the byte array) can
 // recover the URL.
-static URL_MAP: Lazy<Mutex<VecDeque<UrlEntry>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+static ACTIVE_REQUESTS: Lazy<Mutex<VecDeque<ActiveRequest>>> =
+    Lazy::new(|| Mutex::new(VecDeque::new()));
 
 struct ForwardJob {
     path: &'static str,
-    game_url: Option<String>,
-    headers: Vec<(String, String)>,
+    context: Arc<RequestContext>,
     body: Vec<u8>,
 }
 
 struct PendingRequest {
-    compressed: usize,
+    compressed: managed::RootedObject,
     body: Vec<u8>,
 }
 
-/// Request metadata queued by WwwPost and consumed by DecompressResponse in
-/// FIFO order (Cute.Http's taskQueue is serial, so request/response strictly
-/// alternate). The response leg carries the request headers too — for a
-/// stateless forwarder the request headers are the only header context
-/// available to tag the matching response.
-struct UrlEntry {
+struct RequestContext {
+    request_id: String,
     url: String,
     headers: Vec<(String, String)>,
+    config: NotifierConfig,
+}
+
+struct ActiveRequest {
+    owner: managed::RootedObject,
+    response: Option<managed::RootedObject>,
+    context: Arc<RequestContext>,
 }
 
 struct PendingConfig {
@@ -102,7 +88,7 @@ struct PendingConfig {
     changed_at: Instant,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct NotifierConfig {
     host: String,
     timeout_ms: u64,
@@ -196,7 +182,6 @@ fn current_config() -> NotifierConfig {
 fn set_current_config(config: NotifierConfig) {
     if let Ok(mut current) = CONFIG.write() {
         *current = config;
-        CONFIG_VERSION.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -281,6 +266,8 @@ fn start_forwarder() -> Option<SyncSender<ForwardJob>> {
 fn make_agent(config: &NotifierConfig) -> ureq::Agent {
     let timeout = config.timeout();
     let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
         .timeout_connect(Some(timeout))
         .timeout_recv_response(Some(timeout))
         .timeout_send_body(Some(timeout));
@@ -302,78 +289,74 @@ fn debug_proxy() -> Option<ureq::Proxy> {
 }
 
 fn run_forwarder(receiver: Receiver<ForwardJob>) {
-    let mut seen_version = CONFIG_VERSION.load(Ordering::Acquire);
-    let mut config = current_config();
-    let mut agent = make_agent(&config);
-
+    let mut transport = None;
     while let Ok(job) = receiver.recv() {
-        let version = CONFIG_VERSION.load(Ordering::Acquire);
-        if version != seen_version {
-            config = current_config();
-            agent = make_agent(&config);
-            seen_version = version;
+        let context = &job.context;
+        let (config, agent) =
+            transport.get_or_insert_with(|| (context.config.clone(), make_agent(&context.config)));
+        if *config != context.config {
+            *agent = make_agent(&context.config);
+            *config = context.config.clone();
         }
-
-        let url = config.url(job.path);
         let mut request = agent
-            .post(url.as_str())
-            .header("Content-Type", "application/octet-stream");
-
-        if let Some(game_url) = job.game_url.as_deref() {
-            request = request.header("X-Hachimi-Game-Url", &header_value(game_url));
+            .post(config.url(job.path))
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Hachimi-Request-Id", &context.request_id)
+            .header("X-Hachimi-Game-Url", header_value(&context.url));
+        for (name, value) in &context.headers {
+            request = request.header(format!("X-Hachimi-{name}"), header_value(value));
         }
-        // Forward the game's own request headers under an X-Hachimi- prefix so
-        // they can't collide with the forwarder's own transport headers.
-        for (name, value) in &job.headers {
-            let prefixed = format!("X-Hachimi-{name}");
-            request = request.header(&prefixed, &header_value(value));
+        match request.send(job.body.as_slice()) {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => warn_!(
+                "通知被拒绝: {} url={} RequestId={} target={} HTTP={}",
+                job.path,
+                context.url,
+                context.request_id,
+                config.host,
+                response.status()
+            ),
+            Err(error) => warn_!(
+                "通知发送失败: {} url={} RequestId={} target={} error={}",
+                job.path,
+                context.url,
+                context.request_id,
+                config.host,
+                error
+            ),
         }
-
-        let _ = request.send(job.body.as_slice());
     }
 }
 
-fn forward(
-    path: &'static str,
-    game_url: Option<String>,
-    headers: Vec<(String, String)>,
-    body: &[u8],
-) {
-    if body.is_empty() {
-        return;
-    }
-
+fn forward(path: &'static str, context: Arc<RequestContext>, body: Vec<u8>) {
     let Some(sender) = FORWARDER.as_ref() else {
-        warn_once(
-            &WORKER_DOWN_LOGGED,
-            "httpforward worker is unavailable; dropping traffic",
+        warn_!(
+            "丢弃通知: 后台线程不可用 path={} url={} RequestId={}",
+            path,
+            context.url,
+            context.request_id
         );
         return;
     };
-
-    let job = ForwardJob {
+    match sender.try_send(ForwardJob {
         path,
-        game_url,
-        headers,
-        body: body.to_vec(),
-    };
-
-    match sender.try_send(job) {
+        context,
+        body,
+    }) {
         Ok(()) => {}
-        Err(TrySendError::Full(_)) => warn_once(
-            &QUEUE_FULL_LOGGED,
-            "httpforward queue is full; dropping traffic",
-        ),
-        Err(TrySendError::Disconnected(_)) => warn_once(
-            &WORKER_DOWN_LOGGED,
-            "httpforward worker stopped; dropping traffic",
-        ),
-    }
-}
-
-fn warn_once(flag: &AtomicBool, msg: &str) {
-    if !flag.swap(true, Ordering::Relaxed) {
-        warn_!("{}", msg);
+        Err(error) => {
+            let (reason, job) = match error {
+                TrySendError::Full(job) => ("发送队列已满", job),
+                TrySendError::Disconnected(job) => ("后台线程已停止", job),
+            };
+            warn_!(
+                "丢弃通知: {} path={} url={} RequestId={}",
+                reason,
+                job.path,
+                job.context.url,
+                job.context.request_id
+            );
+        }
     }
 }
 
@@ -390,77 +373,134 @@ fn header_value(value: &str) -> String {
     encoded
 }
 
-/// Pushes (`url`, `headers`) for the next response. When the queue is full
-/// the oldest entry is evicted; a later take_url on that request will miss and
-/// the caller drops the body (fail-fast).
-fn store_url(url: String, headers: Vec<(String, String)>) {
-    if url.is_empty() {
-        return;
-    }
-    let Ok(mut map) = URL_MAP.lock() else {
-        return;
-    };
-    if map.len() >= URL_MAP_CAPACITY {
-        map.pop_front();
-    }
-    map.push_back(UrlEntry { url, headers });
-}
-
-/// Pops the oldest entry. None means no request is pending; the caller drops
-/// the response body (fail-fast — never emit an untagged body).
-fn take_url() -> Option<(String, Vec<(String, String)>)> {
-    URL_MAP
-        .lock()
-        .ok()
-        .and_then(|mut map| map.pop_front().map(|entry| (entry.url, entry.headers)))
-}
-
-// ---- Request-side pending body map ----
-//
-// The request URL is only available at WWWRequest.Post, which runs *after*
-// HttpHelper.CompressRequest has already produced the compressed byte array.
-// So CompressRequest parks the uncompressed body keyed by the compressed
-// byte-array identity, and Post retrieves it to forward alongside the URL.
-
 fn queue_pending_request(compressed: usize, body: Vec<u8>) {
-    let overflow = {
-        let Ok(mut pending) = PENDING_REQUESTS.lock() else {
+    let compressed = match managed::pin(compressed) {
+        Ok(root) => root,
+        Err(error) => {
+            warn_!("丢弃压缩前正文: {}; Post 尚未提供 URL/RequestId", error);
             return;
-        };
-
-        let overflow = if pending.len() >= PENDING_REQUEST_CAPACITY {
-            pending.pop_front();
-            true
-        } else {
-            false
-        };
-        pending.push_back(PendingRequest { compressed, body });
-        overflow
+        }
     };
+    let mut pending = PENDING_REQUESTS.lock().unwrap();
+    pending.retain(|entry| entry.compressed.address() != compressed.address());
+    if pending.len() == PENDING_REQUEST_CAPACITY {
+        let dropped = pending.pop_front().unwrap();
+        warn_!(
+            "丢弃压缩前正文: 待匹配队列已满 compressed={:#x}; Post 尚未提供 URL/RequestId",
+            dropped.compressed.address()
+        );
+    }
+    pending.push_back(PendingRequest { compressed, body });
+}
 
-    if overflow {
-        // Oldest pending body evicted before Post could match it; it can no
-        // longer be associated with a URL, so drop it (fail-fast).
-        warn_once(
-            &REQUEST_DROPPED_LOGGED,
-            "httpforward pending request overflow; dropped oldest unmatched request body",
+fn take_pending_request(compressed: usize) -> Option<Vec<u8>> {
+    let mut pending = PENDING_REQUESTS.lock().unwrap();
+    let index = pending
+        .iter()
+        .position(|entry| entry.compressed.address() == compressed)?;
+    pending.remove(index).map(|entry| entry.body)
+}
+
+fn remove_attempt(owner: usize) {
+    let mut active = ACTIVE_REQUESTS.lock().unwrap();
+    if let Some(index) = active
+        .iter()
+        .position(|entry| entry.owner.address() == owner)
+    {
+        let entry = active.remove(index).unwrap();
+        info!(
+            "清理未完成关联: url={} RequestId={}",
+            entry.context.url, entry.context.request_id
         );
     }
 }
 
-/// Returns the parked body only on an exact match against `compressed`. A miss
-/// yields `None` and the caller drops the body (fail-fast).
-fn take_pending_request(compressed: usize) -> Option<Vec<u8>> {
-    let mut pending = PENDING_REQUESTS.lock().ok()?;
-    if compressed != 0 {
-        if let Some(index) = pending
-            .iter()
-            .position(|request| request.compressed == compressed)
-        {
-            return pending.remove(index).map(|request| request.body);
-        }
+fn store_attempt(owner: usize, context: Arc<RequestContext>) -> Result<(), String> {
+    let owner = managed::pin(owner)?;
+    let mut active = ACTIVE_REQUESTS.lock().unwrap();
+    if active.len() == ACTIVE_REQUEST_CAPACITY {
+        let dropped = active.pop_front().unwrap();
+        warn_!(
+            "丢弃响应关联: 关联表已满 url={} RequestId={}",
+            dropped.context.url,
+            dropped.context.request_id
+        );
     }
-    None
+    active.push_back(ActiveRequest {
+        owner,
+        response: None,
+        context,
+    });
+    Ok(())
+}
+
+fn bind_response(owner: usize, response: usize) {
+    let mut active = ACTIVE_REQUESTS.lock().unwrap();
+    if let Some(entry) = active
+        .iter_mut()
+        .find(|entry| entry.owner.address() == owner)
+    {
+        entry.response = None;
+        if response != 0 {
+            match managed::pin(response) {
+                Ok(root) => entry.response = Some(root),
+                Err(error) => warn_!(
+                    "丢弃响应关联: {} url={} RequestId={}",
+                    error,
+                    entry.context.url,
+                    entry.context.request_id
+                ),
+            }
+        }
+    } else {
+        warn_!(
+            "无法关联响应数组: WWWRequest={:#x} response={:#x}; 没有该对象的 URL/RequestId",
+            owner,
+            response
+        );
+    }
+}
+
+fn take_response(response: usize) -> Option<Arc<RequestContext>> {
+    let mut active = ACTIVE_REQUESTS.lock().unwrap();
+    let index = active.iter().position(|entry| {
+        entry
+            .response
+            .as_ref()
+            .is_some_and(|root| root.address() == response)
+    })?;
+    active.remove(index).map(|entry| entry.context)
+}
+
+#[repr(C)]
+struct WindowsGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoCreateGuid(guid: *mut WindowsGuid) -> i32;
+}
+
+fn new_request_id() -> Result<String, String> {
+    let mut guid = WindowsGuid {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+    let result = unsafe { CoCreateGuid(&mut guid) };
+    if result < 0 {
+        return Err(format!("CoCreateGuid HRESULT={result:#x}"));
+    }
+    let mut id = format!("{:08x}{:04x}{:04x}", guid.data1, guid.data2, guid.data3);
+    for byte in guid.data4 {
+        write!(id, "{byte:02x}").unwrap();
+    }
+    Ok(id)
 }
 
 fn normalize_host(mut host: String) -> Option<String> {
@@ -593,263 +633,194 @@ fn array_body(arr: usize) -> Option<Vec<u8>> {
     (len > 0).then(|| unsafe { std::slice::from_raw_parts(ptr, len).to_vec() })
 }
 
-fn forward_array(
-    endpoint: &'static str,
-    game_url: Option<String>,
-    headers: Vec<(String, String)>,
-    arr: usize,
-) {
-    if let Some(body) = array_body(arr) {
-        forward(endpoint, game_url, headers, &body);
-    }
-}
+// All hook signatures include IL2CPP's trailing MethodInfo*.
+type TransformFn = extern "C" fn(usize, usize) -> usize;
+type WwwPostFn = extern "C" fn(usize, usize, usize, usize, usize);
+type WwwGetBytesFn = extern "C" fn(usize, usize) -> usize;
+type WwwDisposeFn = extern "C" fn(usize, usize);
 
-// ---- Il2Cpp introspection helpers ----
-//
-// Layouts (verified against this build's IDB):
-//   System.String:        [hdr 0x10][length:i32 @0x10][utf16 chars @0x14]
-//   Il2Cpp array<T>:      [hdr 0x18][max_length:usize @0x18][T... @0x20]
-//   Dictionary<K,V>:      fields at +0x10; _entries @+0x18, _count @+0x20,
-//                         _freeList @+0x24, _freeCount @+0x28
-//   Entry (TKey=TValue):  [hashCode:i32][next:i32][key:ptr][value:ptr] = 24B
-// Valid entries have hashCode >= 0; free entries have hashCode < 0 and are
-// chained via `next`.
-
-// Dictionary object: [hdr 0x10][fields...]. Offsets below are relative to the
-// object base (i.e. already include the 0x10 header).
-const DICT_ENTRIES_OFFSET: usize = 0x18;
-const DICT_COUNT_OFFSET: usize = 0x20;
-const ENTRY_SIZE: usize = 24;
-const ENTRY_HASHCODE_OFFSET: usize = 0x0;
-const ENTRY_KEY_OFFSET: usize = 0x8;
-const ENTRY_VALUE_OFFSET: usize = 0x10;
-
-/// Headers dropped before forwarding: transport-describing headers that would
-/// corrupt the relayed request (wrong host, mismatched body length, hop-by-hop
-/// semantics per RFC 7230 §6.1), plus `content-type` (the forwarder emits its
-/// own; the game's body encoding is opaque to URA).
-const DROPPED_HEADERS: &[&str] = &[
-    "host",
-    "content-length",
-    "content-type",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "upgrade",
-];
-
-fn is_dropped_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    DROPPED_HEADERS.iter().any(|h| *h == lower.as_str())
-}
-
-/// Reads an il2cpp `Dictionary<string,string>` into a list of `(name, value)`
-/// pairs, dropping headers that are unsafe to forward verbatim (see
-/// `DROPPED_HEADERS`). Used for the request headers passed to `Post`.
-fn read_string_dict(dict: usize) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if dict == 0 {
-        return out;
-    }
-    let count = unsafe { *((dict + DICT_COUNT_OFFSET) as *const i32) };
-    if count <= 0 {
-        return out;
-    }
-    let entries = unsafe { *((dict + DICT_ENTRIES_OFFSET) as *const usize) };
-    if entries == 0 {
-        return out;
-    }
-    // max_length of the _entries array.
-    let capacity = unsafe { *((entries + 0x18) as *const usize) };
-
-    let entries_base = entries + ARRAY_HEADER_SIZE;
-    for i in 0..capacity {
-        let entry_addr = entries_base + i * ENTRY_SIZE;
-        let hash_code = unsafe { *((entry_addr + ENTRY_HASHCODE_OFFSET) as *const i32) };
-        // hashCode >= 0 marks a live entry; free entries use hashCode < 0.
-        if hash_code < 0 {
-            continue;
-        }
-        let key = unsafe { *((entry_addr + ENTRY_KEY_OFFSET) as *const usize) };
-        let value = unsafe { *((entry_addr + ENTRY_VALUE_OFFSET) as *const usize) };
-        let key = read_il2cpp_string(key);
-        if is_dropped_header(&key) {
-            continue;
-        }
-        let value = read_il2cpp_string(value);
-        out.push((key, value));
-        if out.len() >= count as usize {
-            break;
-        }
-    }
-    out
-}
-
-// ---- Hooks ----
-
-type CompressRequestFn = extern "C" fn(usize) -> usize;
-
-extern "C" fn CompressRequest(data: usize) -> usize {
-    // The request URL isn't known yet (it only surfaces at WWWRequest.Post,
-    // which runs after this). Park the uncompressed body keyed by the
-    // compressed byte array so Post can forward it with the URL. If Post isn't
-    // hooked the body can never be tagged, so drop it (fail-fast) rather than
-    // emit an untagged request.
-    let body = array_body(data);
-    let orig: CompressRequestFn =
+extern "C" fn CompressRequest(data: usize, method: usize) -> usize {
+    let orig: TransformFn =
         unsafe { std::mem::transmute(api::get_trampoline(CompressRequest as *const () as usize)) };
-    let compressed = orig(data);
-
-    if let Some(body) = body {
-        if POST_HOOKED.load(Ordering::Acquire) {
-            queue_pending_request(compressed, body);
-        }
+    if !CAPTURE_ENABLED.load(Ordering::Acquire) {
+        return orig(data, method);
     }
-
+    let body = array_body(data);
+    let compressed = orig(data, method);
+    if let Some(body) = body.filter(|_| compressed != 0) {
+        queue_pending_request(compressed, body);
+    } else {
+        warn_!("丢弃请求正文: 压缩输入或输出为空; Post 尚未提供 URL/RequestId");
+    }
     compressed
 }
 
-type DecompressResponseFn = extern "C" fn(usize) -> usize;
-
-extern "C" fn DecompressResponse(data: usize) -> usize {
-    // Pop the oldest pending request metadata (FIFO). Cute.Http processes its
-    // task queue serially, so Post (which pushes) and DecompressResponse
-    // (which pops) strictly alternate per request. The response carries the
-    // matching request's headers — for a stateless forwarder they are the
-    // only header context available to tag the response.
-    let entry = take_url();
-    let orig: DecompressResponseFn = unsafe {
+extern "C" fn DecompressResponse(data: usize, method: usize) -> usize {
+    let orig: TransformFn = unsafe {
         std::mem::transmute(api::get_trampoline(
             DecompressResponse as *const () as usize,
         ))
     };
-    let decompressed = orig(data);
-    if let Some((url, headers)) = entry {
-        forward_array(RESPONSE_PATH, Some(url), headers, decompressed);
-    } else if decompressed != 0 {
-        warn_once(
-            &RESPONSE_DROPPED_LOGGED,
-            "httpforward response had no pending request; dropped response body without URL",
+    if !CAPTURE_ENABLED.load(Ordering::Acquire) {
+        return orig(data, method);
+    }
+    let context = take_response(data);
+    let decompressed = orig(data, method);
+    if let Some(context) = context {
+        if let Some(body) = array_body(decompressed) {
+            forward(RESPONSE_PATH, context, body);
+        } else {
+            warn_!(
+                "丢弃响应通知: 解压结果为空 url={} RequestId={}",
+                context.url,
+                context.request_id
+            );
+        }
+    } else {
+        warn_!(
+            "丢弃响应通知: 数组身份未关联 response={:#x}; 无法确定 URL/RequestId",
+            data
         );
     }
     decompressed
 }
 
-type WwwPostFn = extern "C" fn(usize, usize, usize, usize) -> usize;
-
-extern "C" fn WwwPost(this: usize, url: usize, post_data: usize, headers: usize) -> usize {
+extern "C" fn WwwPost(this: usize, url: usize, post_data: usize, headers: usize, method: usize) {
     let orig: WwwPostFn =
         unsafe { std::mem::transmute(api::get_trampoline(WwwPost as *const () as usize)) };
-    let game_url = (url != 0)
-        .then(|| read_il2cpp_string(url))
-        .filter(|v| !v.is_empty());
-    // Request headers arrive here as a Dictionary<string,string>.
-    let req_headers = read_string_dict(headers);
-    // post_data is the compressed request byte array from CompressRequest;
-    // take_pending_request returns the parked body only on an exact match.
-    // Fail-fast: a miss means we can't tag this request, so drop it.
-    if let Some(body) = take_pending_request(post_data) {
-        forward(REQUEST_PATH, game_url.clone(), req_headers.clone(), &body);
-    } else if post_data != 0 {
-        warn_once(
-            &REQUEST_DROPPED_LOGGED,
-            "httpforward request URL match missed; dropped request body without URL",
-        );
-    }
-    // Queue the request metadata so DecompressResponse can pop it in FIFO
-    // order and tag the matching response.
-    if let Some(url) = game_url {
-        store_url(url, req_headers);
-    }
-    let _ = this;
-    orig(this, url, post_data, headers)
-}
-
-fn read_il2cpp_string(s: usize) -> String {
-    if s == 0 {
-        return String::new();
-    }
-    unsafe {
-        let length = *((s + 0x10) as *const i32) as usize;
-        if length == 0 {
-            return String::new();
+    if CAPTURE_ENABLED.load(Ordering::Acquire) {
+        remove_attempt(this);
+        let body = take_pending_request(post_data);
+        let game_url = managed::read_string(url);
+        let capture = new_request_id().and_then(|request_id| {
+            let game_url = game_url
+                .as_ref()
+                .map_err(|error| format!("{error} RequestId={request_id}"))?;
+            if game_url.is_empty() {
+                return Err(format!("URL 为空 RequestId={request_id}"));
+            }
+            managed::read_headers(headers)
+                .map(|headers| {
+                    Arc::new(RequestContext {
+                        request_id: request_id.clone(),
+                        url: game_url.clone(),
+                        headers,
+                        config: current_config(),
+                    })
+                })
+                .map_err(|error| format!("{error} RequestId={request_id}"))
+        });
+        match capture {
+            Ok(context) => {
+                if let Err(error) = store_attempt(this, context.clone()) {
+                    warn_!(
+                        "丢弃响应关联: {} url={} RequestId={}",
+                        error,
+                        context.url,
+                        context.request_id
+                    );
+                }
+                if let Some(body) = body {
+                    forward(REQUEST_PATH, context, body);
+                } else {
+                    warn_!(
+                        "丢弃请求通知: 压缩数组身份未匹配 compressed={:#x} url={} RequestId={}",
+                        post_data,
+                        context.url,
+                        context.request_id
+                    );
+                }
+            }
+            Err(error) => warn_!(
+                "丢弃本次通知关联: url={} error={}",
+                game_url.as_deref().unwrap_or("<无法读取>"),
+                error
+            ),
         }
-        let chars_ptr = (s + 0x14) as *const u16;
-        let chars = std::slice::from_raw_parts(chars_ptr, length);
-        String::from_utf16_lossy(chars)
     }
+    orig(this, url, post_data, headers, method);
 }
 
-// ---- Init ----
+extern "C" fn WwwGetBytes(this: usize, method: usize) -> usize {
+    let orig: WwwGetBytesFn =
+        unsafe { std::mem::transmute(api::get_trampoline(WwwGetBytes as *const () as usize)) };
+    let response = orig(this, method);
+    if CAPTURE_ENABLED.load(Ordering::Acquire) {
+        bind_response(this, response);
+    }
+    response
+}
 
-/// Plugin init entry point (V3 API).
+extern "C" fn WwwDispose(this: usize, method: usize) {
+    let orig: WwwDisposeFn =
+        unsafe { std::mem::transmute(api::get_trampoline(WwwDispose as *const () as usize)) };
+    if CAPTURE_ENABLED.load(Ordering::Acquire) {
+        remove_attempt(this);
+    }
+    orig(this, method);
+}
+
+fn install_hooks() -> Result<(), String> {
+    managed::init()?;
+    let umamusume = api::get_assembly_image(c"umamusume.dll");
+    let cute_http = api::get_assembly_image(c"Cute.Http.Assembly.dll");
+    let helper = api::get_class(umamusume, c"Gallop", c"HttpHelper");
+    let www = api::get_class(cute_http, c"Cute.Http", c"WWWRequest");
+    let hooks = [
+        (
+            helper,
+            c"CompressRequest",
+            1,
+            CompressRequest as *const () as usize,
+        ),
+        (
+            helper,
+            c"DecompressResponse",
+            1,
+            DecompressResponse as *const () as usize,
+        ),
+        (www, c"Post", 3, WwwPost as *const () as usize),
+        (www, c"get_bytes", 0, WwwGetBytes as *const () as usize),
+        (www, c"Dispose", 0, WwwDispose as *const () as usize),
+    ];
+    let mut resolved = Vec::new();
+    for (class, name, argc, hook) in hooks {
+        let address = api::get_method_addr(class, name, argc);
+        if address == 0 {
+            return Err(format!("找不到必需方法 {}", name.to_string_lossy()));
+        }
+        resolved.push((name, address, hook));
+    }
+    let mut installed = Vec::new();
+    for (name, address, hook) in resolved {
+        if !api::hook(address, hook) {
+            for installed_hook in installed.into_iter().rev() {
+                if !api::unhook(installed_hook) {
+                    warn_!("撤销 hook 失败: {:#x}; 捕获保持禁用", installed_hook);
+                }
+            }
+            return Err(format!("安装 hook 失败: {}", name.to_string_lossy()));
+        }
+        installed.push(hook);
+    }
+    Ok(())
+}
+
 #[no_mangle]
 pub extern "C" fn hachimi_init_v3(get_api: api::HachimiGetApiFn, _version: i32) -> i32 {
     if !api::init(get_api) {
         return 0;
     }
-
-    info!("httpforward plugin initializing");
-    register_gui();
-
-    let umamusume = api::get_assembly_image(c"umamusume.dll");
-    if umamusume == 0 {
-        warn_!("Failed to get umamusume.dll image");
+    if FORWARDER.is_none() {
+        warn_!("httpforward 初始化失败: 无法启动后台发送线程");
         return 0;
     }
-
-    // HttpHelper.CompressRequest / DecompressResponse
-    let http_helper = api::get_class(umamusume, c"Gallop", c"HttpHelper");
-    if http_helper == 0 {
-        warn_!("HttpHelper class not found");
-        return 1; // still Ok, just no hooks
+    if let Err(error) = install_hooks() {
+        warn_!("httpforward 初始化失败: {}", error);
+        return 0;
     }
-
-    let compress_addr = api::get_method_addr(http_helper, c"CompressRequest", 1);
-    if compress_addr != 0 {
-        if !api::hook(compress_addr, CompressRequest as *const () as usize) {
-            warn_!("Failed to hook HttpHelper.CompressRequest");
-        }
-    } else {
-        warn_!("HttpHelper.CompressRequest not found");
-    }
-
-    let decompress_addr = api::get_method_addr(http_helper, c"DecompressResponse", 1);
-    if decompress_addr != 0 {
-        if !api::hook(decompress_addr, DecompressResponse as *const () as usize) {
-            warn_!("Failed to hook HttpHelper.DecompressResponse");
-        }
-    } else {
-        warn_!("HttpHelper.DecompressResponse not found");
-    }
-
-    // Cute.Http.WWWRequest.Post / get_bytes — the only layer that carries
-    // both the game URL and the byte arrays, so URLs are threaded through
-    // here for both request and response forwarding.
-    let cute_http = api::get_assembly_image(c"Cute.Http.Assembly.dll");
-    if cute_http != 0 {
-        let www_request = api::get_class(cute_http, c"Cute.Http", c"WWWRequest");
-        if www_request != 0 {
-            let post_addr = api::get_method_addr(www_request, c"Post", 3);
-            if post_addr != 0 {
-                if api::hook(post_addr, WwwPost as *const () as usize) {
-                    POST_HOOKED.store(true, Ordering::Release);
-                } else {
-                    warn_!("Failed to hook Cute.Http.WWWRequest.Post");
-                }
-            } else {
-                warn_!("Cute.Http.WWWRequest.Post not found");
-            }
-        } else {
-            warn_!("Cute.Http.WWWRequest class not found");
-        }
-    } else {
-        warn_!("Cute.Http.Assembly.dll image not found");
-    }
-
-    info!("httpforward plugin initialized");
+    CAPTURE_ENABLED.store(true, Ordering::Release);
+    register_gui();
+    info!("httpforward 已初始化: RequestId 精确关联协议");
     1
 }
